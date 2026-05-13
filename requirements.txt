@@ -1,23 +1,20 @@
-python-dotenv>=1.0.0
-Flask>=3.0.0
-numpy>=1.26.0; python_version >= "3.9"
-numpy>=1.24.4,<1.25; python_version < "3.9"
-# GPU search requires a CUDA-enabled FAISS build; faiss-cpu keeps local installs working.
-faiss-cpu>=1.8.0
-sentence-transformers>=3.0.0
-torch>=2.3.0
-# 4.53.2+ needs Python 3.9+; 3.8 tops out around 4.46.x on PyPI.
-transformers>=4.53.2,<5.0.0; python_version >= "3.9"
-transformers>=4.44.0,<5.0.0; python_version < "3.9"
-sentencepiece>=0.2.0
-sacremoses>=0.1.1
-indictranstoolkit>=1.1.1; python_version >= "3.10"
-# Cross-lingual search enhancements
-indic-transliteration>=2.3.0
-langdetect>=1.0.9
-nltk>=3.8.1
-mosestokenizer>=1.2.1
-rapidfuzz>=3.0.0
-# Optional: higher-quality ML transliteration (requires fairseq/omegaconf stack).
-# Install manually in a compatible env if needed.
-# ai4bharat-transliteration>=1.0.0
+# Install in this order — torch must come before flash-attn
+
+# 1. PyTorch with CUDA 12 (RTX 3060)
+# Run manually first:
+# pip install torch torchvision torchaudio --index-url https://download.pytorch.org/whl/cu124
+
+# 2. Core dependencies
+flask>=3.0
+numpy>=1.26
+pip install "transformers>=4.40,<4.46"
+sentencepiece
+sentence-transformers>=3.0
+faiss-gpu-cu12
+
+# 3. IndicTrans2 (after torch is installed)
+IndicTransToolkit
+
+# 4. Optional but recommended for faster translation on RTX 3060
+# Install manually after torch:
+# pip install flash-attn --no-build-isolation
