@@ -230,13 +230,14 @@ def summarize(query: str, chunks: List[Chunk]) -> str:
 def retrieve(
     query: str,
     top_k: int = config.TOP_K,
+    score_threshold: float = config.SCORE_THRESHOLD,
     query_rewrite: bool = config.QUERY_REWRITE,
 ) -> dict:
     original_query = query
     if query_rewrite:
         query = rewrite_query(query)
 
-    chunks  = search(query, top_k=top_k)
+    chunks  = search(query, top_k=top_k, score_threshold=score_threshold)
     summary = summarize(query, chunks)
 
     return {
@@ -244,7 +245,7 @@ def retrieve(
         "rewritten_query":  query,
         "total":            len(chunks),
         "summary":          summary,
-        "score_threshold":  config.SCORE_THRESHOLD,
+        "score_threshold":  score_threshold,
         "faiss_candidates": config.FAISS_CANDIDATES,
         "chunks": [
             {

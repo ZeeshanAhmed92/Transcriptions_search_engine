@@ -72,6 +72,23 @@ def _load():
     log.info(f"IndicTrans2 loaded on {_device}")
 
 
+def release() -> None:
+    """Unload the translation model from GPU and free VRAM."""
+    global _tokenizer, _model, _processor, _device
+    import gc
+    if _model is not None:
+        _model.cpu()
+        del _model
+        _model = None
+    _tokenizer = None
+    _processor = None
+    _device    = None
+    if torch.cuda.is_available():
+        torch.cuda.empty_cache()
+    gc.collect()
+    log.info("IndicTrans2 released from GPU")
+
+
 def translate_batch(hindi_texts: List[str], batch_size: int = 16) -> List[str]:
     """
     Translate a list of Hindi strings to English using IndicTrans2.

@@ -9,11 +9,10 @@ FAISS_INDEX     = os.getenv("FAISS_INDEX",     "rag_index.faiss")
 FAISS_META      = os.getenv("FAISS_META",      "rag_index_meta.json")
 
 # Embedding model (used for ENGLISH text after translation)
-# Any good English sentence embedding model works here.
-# intfloat/multilingual-e5-large  (~560 MB)  excellent, use this
+# BAAI/bge-m3                     (~570 MB)  best multilingual, CLS pool, no prefix — recommended
+# intfloat/multilingual-e5-large  (~560 MB)  good, average pool + query/passage prefix
 # intfloat/multilingual-e5-base   (~270 MB)  smaller, slightly less accurate
-# BAAI/bge-large-en-v1.5          (~335 MB)  great English-only option
-EMBEDDING_MODEL = os.getenv("EMBEDDING_MODEL", "intfloat/multilingual-e5-large")
+EMBEDDING_MODEL = os.getenv("EMBEDDING_MODEL", "BAAI/bge-m3")
 
 # Chunking
 WINDOW_SIZE = int(os.getenv("WINDOW_SIZE", "2"))
@@ -38,12 +37,12 @@ FAISS_GPU_ID  = int(os.getenv("FAISS_GPU_ID", "0"))
 # indic-en-1B is higher quality (~2 GB in fp16)
 INDICTRANS_MODEL = os.getenv(
     "INDICTRANS_MODEL",
-    "ai4bharat/indictrans2-indic-en-dist-200M"
+    "ai4bharat/indictrans2-indic-en-1B"
 )
 
 # Ollama (used for SUMMARY only - translation no longer needs Ollama)
 OLLAMA_URL = os.getenv("OLLAMA_URL", "http://localhost:11434/api/generate")
-LLM_MODEL  = os.getenv("LLM_MODEL",  "qwen3.5:4b")
+LLM_MODEL  = os.getenv("LLM_MODEL",  "deepseek-r1:8b")
 
 # Flask
 PORT = int(os.getenv("PORT", "5001"))

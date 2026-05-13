@@ -1,8 +1,9 @@
 """
-embedder.py  -  Correct e5-large embedding using the exact HuggingFace implementation.
+embedder.py  -  Unified embedding for e5 and BGE-M3 family models.
 
-Uses the average_pool + F.normalize pattern from the official e5-large docs:
-https://huggingface.co/intfloat/multilingual-e5-large
+- intfloat/multilingual-e5-*  : average pool + "query:"/"passage:" prefix
+- BAAI/bge-m3                 : CLS token pool, no prefix
+- Other models                : average pool, no prefix
 
 Both pipeline.py and retriever.py import from here so the implementation
 is consistent between index-build time and query time.
@@ -50,22 +51,36 @@ def _average_pool(last_hidden_states: Tensor, attention_mask: Tensor) -> Tensor:
     return last_hidden.sum(dim=1) / attention_mask.sum(dim=1)[..., None]
 
 
+def _cls_pool(last_hidden_states: Tensor) -> Tensor:
+    """CLS token pooling — used by BGE-M3."""
+    return last_hidden_states[:, 0]
+
+
+def _model_family() -> str:
+    name = config.EMBEDDING_MODEL.lower()
+    if "e5" in name:
+        return "e5"
+    if "bge-m3" in name or "bge_m3" in name:
+        return "bge-m3"
+    return "other"
+
+
 def embed(texts: list[str], prefix: str = "passage", batch_size: int = 32) -> np.ndarray:
     """
-    Embed a list of texts using multilingual-e5-large.
+    Embed a list of texts.
 
     Args:
         texts:      list of strings to embed
-        prefix:     "passage" for documents, "query" for search queries
+        prefix:     "passage" for documents, "query" for search queries (e5 only)
         batch_size: how many texts to process at once (reduce if OOM)
 
     Returns:
-        numpy array of shape (N, 1024), L2-normalised, dtype float32
+        numpy array of shape (N, D), L2-normalised, dtype float32
     """
     _load_model()
-    use_prefix = "e5" in config.EMBEDDING_MODEL.lower()
+    family = _model_family()
 
-    if use_prefix:
+    if family == "e5":
         prefixed = [f"{prefix}: {t}" for t in texts]
     else:
         prefixed = texts
@@ -89,9 +104,13 @@ def embed(texts: list[str], prefix: str = "passage", batch_size: int = 32) -> np
         with torch.no_grad():
             outputs = _model(**batch_dict)
 
-        embeddings = _average_pool(
-            outputs.last_hidden_state, batch_dict["attention_mask"]
-        )
+        if family == "bge-m3":
+            embeddings = _cls_pool(outputs.last_hidden_state)
+        else:
+            embeddings = _average_pool(
+                outputs.last_hidden_state, batch_dict["attention_mask"]
+            )
+
         embeddings = F.normalize(embeddings, p=2, dim=1)
         all_embeddings.append(embeddings.cpu().float().numpy())
 

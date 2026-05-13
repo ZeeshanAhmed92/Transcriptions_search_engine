@@ -27,7 +27,7 @@ import numpy as np
 import faiss
 import config
 from embedder    import embed_passages
-from translator  import translate_batch
+from translator  import translate_batch, release as release_translator
 
 logging.basicConfig(level=logging.INFO, format="%(asctime)s  %(message)s")
 log = logging.getLogger("pipeline")
@@ -258,7 +258,12 @@ def build_index(
 
 def run() -> dict:
     t0 = time.time()
-    n_chunks  = build_chunks()
+    n_chunks = build_chunks()
+
+    # Free IndicTrans2 from GPU before loading the embedding model.
+    # Both models together with Ollama would exceed 12 GB VRAM.
+    release_translator()
+
     n_vectors = build_index()
     return {
         "status":    "ok",
