@@ -1,266 +1,280 @@
 """
-retriever.py  -  Search + summarize.
+retriever.py  -  Hybrid retrieval + precise span extraction.
 
-Loads the FAISS index built from English-translated passages.
-Embeds English queries using the same embedder module as pipeline.py.
+Query flow:
+  SymSpell correct
+    -> BGE-m3 dense top-K  +  BM25 lexical top-K
+    -> Reciprocal Rank Fusion
+    -> bge-reranker-v2-m3 cross-encoder rerank (keep best units)
+    -> split winning units into sentences, score each with the SAME
+       cross-encoder, return only the minimal contiguous span that
+       answers the query (not the whole chunk)
+    -> citation: channel, filename, absolute broadcast time, offset
+
+English in, English out. Pure extractive - every returned word is verbatim
+from the translated transcript and traceable to a broadcast timestamp.
 """
 
 import json
 import logging
-import re
-import urllib.request
-from dataclasses import dataclass
-from typing import List, Optional, Tuple
+import pickle
+from dataclasses import asdict, dataclass
+from typing import Dict, List, Optional, Tuple
 
+import faiss
 import numpy as np
+
 import config
-from embedder import embed_query as _embed_query_fn
+from chunking import estimate_sentence_span, fmt_offset, split_sentences_en, tokenize_bm25
+from embedder import embed_query
+from spell import correct_query, load_symspell
 
 log = logging.getLogger("retriever")
 
-# ---------------------------------------------------------------------------
-# FAISS state
-# ---------------------------------------------------------------------------
-
-_index   = None
-_gpu_res = None
-_meta: List[dict] = []
-
-
-def _load_index() -> None:
-    global _index, _gpu_res, _meta
-    if _index is not None:
-        return
-
-    import os, faiss
-    if not (os.path.exists(config.FAISS_INDEX) and os.path.exists(config.FAISS_META)):
-        raise RuntimeError("Vector store not found. Run:  python pipeline.py")
-
-    cpu_index = faiss.read_index(config.FAISS_INDEX)
-
-    if config.USE_GPU_FAISS:
-        try:
-            _gpu_res = faiss.StandardGpuResources()
-            _index   = faiss.index_cpu_to_gpu(_gpu_res, config.FAISS_GPU_ID, cpu_index)
-            log.info(f"FAISS on GPU:{config.FAISS_GPU_ID}  ({_index.ntotal} vectors)")
-        except Exception as exc:
-            log.warning(f"GPU FAISS failed ({exc}), using CPU")
-            _index = cpu_index
-    else:
-        _index = cpu_index
-        log.info(f"FAISS on CPU  ({_index.ntotal} vectors)")
-
-    with open(config.FAISS_META, encoding="utf-8") as f:
-        _meta = json.load(f)
-
-
-def reload() -> None:
-    global _index, _gpu_res, _meta
-    _index = None; _gpu_res = None; _meta = []
-    _load_index()
-
-
-def index_ready() -> bool:
-    return _index is not None and bool(_meta)
-
-
-# ---------------------------------------------------------------------------
-# Chunk dataclass
-# ---------------------------------------------------------------------------
 
 @dataclass
-class Chunk:
-    rank:            int
-    score:           float
-    channel:         str
-    filename:        str
-    date:            str
-    recorded_at:     Optional[str]
-    start_sec:       float
-    end_sec:         float
-    broadcast_start: Optional[str]
-    broadcast_end:   Optional[str]
-    hindi_text:      str
-    english_text:    str
+class Citation:
+    channel: str
+    filename: str
+    date: str
+    recorded_at: str
+    window_start_sec: float
+    window_end_sec: float
+    broadcast_window_start: Optional[str]
+    broadcast_window_end: Optional[str]
+    est_broadcast_time: Optional[str]
+    offset_in_file: str
 
 
-# ---------------------------------------------------------------------------
-# Search
-# ---------------------------------------------------------------------------
-
-def search(
-    query: str,
-    top_k: int = config.TOP_K,
-    score_threshold: float = config.SCORE_THRESHOLD,
-) -> List[Chunk]:
-    """
-    Embed the English query (same model + pooling as index-build time)
-    and retrieve top-K most similar chunks.
-    """
-    _load_index()
-
-    q_vec   = _embed_query_fn(query)   # shape (1, 1024), L2-normalised
-    n_fetch = min(max(config.FAISS_CANDIDATES, top_k), _index.ntotal)
-    scores, indices = _index.search(q_vec, n_fetch)
-
-    chunks = []
-    for rank, (score, idx) in enumerate(zip(scores[0], indices[0]), 1):
-        if int(idx) < 0:
-            continue
-        if float(score) < score_threshold:
-            continue
-        m = _meta[int(idx)]
-        chunks.append(Chunk(
-            rank            = rank,
-            score           = round(float(score), 4),
-            channel         = m["channel"],
-            filename        = m["filename"],
-            date            = m["date"],
-            recorded_at     = m.get("recorded_at"),
-            start_sec       = m["start_sec"],
-            end_sec         = m["end_sec"],
-            broadcast_start = m.get("broadcast_start"),
-            broadcast_end   = m.get("broadcast_end"),
-            hindi_text      = m["hindi_text"],
-            english_text    = m.get("english_text", ""),
-        ))
-        if len(chunks) >= top_k:
-            break
-    return chunks
+@dataclass
+class Answer:
+    text: str
+    score: float
+    english_unit: str
+    hindi_source: str
+    citation: Citation
 
 
-# ---------------------------------------------------------------------------
-# Ollama  –  summary only (translation happens at pipeline build time)
-# ---------------------------------------------------------------------------
+def _sigmoid(x: np.ndarray) -> np.ndarray:
+    return np.where(x >= 0, 1.0 / (1.0 + np.exp(-x)),
+                    np.exp(x) / (1.0 + np.exp(x)))
 
-def _ollama_ok() -> bool:
-    try:
-        urllib.request.urlopen(
-            config.OLLAMA_URL.replace("/api/generate", "/api/tags"), timeout=3
+
+class Retriever:
+    def __init__(self):
+        self._load_artifacts()
+        self._reranker = None  # lazy (heavy model)
+
+    # ----------------------------------------------------------------- load
+    def _load_artifacts(self):
+        with open(config.MANIFEST, encoding="utf-8") as f:
+            self.manifest = json.load(f)
+
+        if self.manifest["embedding_model"] != config.EMBEDDING_MODEL:
+            raise RuntimeError(
+                f"Embedding model mismatch: index built with "
+                f"'{self.manifest['embedding_model']}' but config is "
+                f"'{config.EMBEDDING_MODEL}'. Rebuild: python app.py build"
+            )
+
+        self.index = faiss.read_index(config.FAISS_INDEX)
+        if self.index.d != self.manifest["embedding_dim"]:
+            raise RuntimeError("FAISS dim != manifest dim - rebuild the index.")
+
+        self.meta: List[dict] = []
+        with open(config.META_STORE, encoding="utf-8") as f:
+            for line in f:
+                self.meta.append(json.loads(line))
+        # FAISS row i  <->  meta[i]; index by unit db_id too.
+        self.by_id: Dict[int, dict] = {m["db_id"]: m for m in self.meta}
+        self.rowidx_by_id: Dict[int, int] = {m["db_id"]: i for i, m in enumerate(self.meta)}
+
+        with open(config.BM25_STORE, "rb") as f:
+            bm = pickle.load(f)
+        self.bm25 = bm["bm25"]
+        self.bm25_order: List[int] = bm["order"]
+
+        self.sentences: Dict[int, List[dict]] = {}
+        with open(config.SENTENCE_STORE, encoding="utf-8") as f:
+            for line in f:
+                s = json.loads(line)
+                self.sentences.setdefault(s["unit_id"], []).append(s)
+
+        self.sym = load_symspell(config.SYMSPELL_DICT, config.SPELL_MAX_EDIT)
+        log.info(f"Retriever ready: {len(self.meta)} units, "
+                 f"{sum(len(v) for v in self.sentences.values())} sentences")
+
+    @property
+    def reranker(self):
+        if self._reranker is None:
+            from sentence_transformers import CrossEncoder
+            log.info(f"Loading reranker: {config.RERANKER_MODEL}")
+            self._reranker = CrossEncoder(config.RERANKER_MODEL, device=config.device())
+        return self._reranker
+
+    def _ce_prob(self, pairs: List[Tuple[str, str]]) -> np.ndarray:
+        if not pairs:
+            return np.array([])
+        raw = np.asarray(self.reranker.predict(pairs), dtype="float32").reshape(-1)
+        return _sigmoid(raw)
+
+    # -------------------------------------------------------------- retrieve
+    def dense_search(self, query: str, k: int) -> List[int]:
+        qv = embed_query(query)
+        scores, idx = self.index.search(qv, min(k, self.index.ntotal))
+        return [self.meta[i]["db_id"] for i in idx[0] if i != -1]
+
+    def bm25_search(self, query: str, k: int) -> List[int]:
+        toks = tokenize_bm25(query)
+        if not toks:
+            return []
+        scores = self.bm25.get_scores(toks)
+        top = np.argsort(scores)[::-1][:k]
+        return [self.bm25_order[i] for i in top if scores[i] > 0]
+
+    @staticmethod
+    def rrf_fuse(dense: List[int], bm25: List[int], k: int) -> List[int]:
+        fused: Dict[int, float] = {}
+        for rank, did in enumerate(dense):
+            fused[did] = fused.get(did, 0.0) + 1.0 / (k + rank + 1)
+        for rank, did in enumerate(bm25):
+            fused[did] = fused.get(did, 0.0) + 1.0 / (k + rank + 1)
+        return [d for d, _ in sorted(fused.items(), key=lambda kv: -kv[1])]
+
+    def rerank(self, query: str, unit_ids: List[int], keep: int) -> List[Tuple[int, float]]:
+        pairs = [(query, self.by_id[d]["english_text"] or self.by_id[d]["hindi_text"])
+                 for d in unit_ids]
+        probs = self._ce_prob(pairs)
+        ranked = sorted(zip(unit_ids, probs), key=lambda kv: -kv[1])
+        return [(d, float(p)) for d, p in ranked[:keep]]
+
+    # --------------------------------------------------------- span extract
+    def _extract_span(self, query: str, unit_id: int) -> Optional[Tuple[str, float, int, int]]:
+        """Return (span_text, best_prob, char_start, char_end) or None."""
+        meta = self.by_id[unit_id]
+        sents = self.sentences.get(unit_id)
+        eng = meta["english_text"] or ""
+        if not sents:
+            sents = [{"text": s, "char_start": cs, "char_end": ce}
+                     for s, cs, ce in split_sentences_en(eng)]
+        if not sents:
+            return None
+
+        probs = self._ce_prob([(query, s["text"]) for s in sents])
+        best = int(np.argmax(probs))
+        if probs[best] < config.RERANK_SCORE_FLOOR:
+            return None
+
+        # Grow a contiguous span around the best sentence: add the stronger
+        # neighbour while it clears the floor and we are under the cap.
+        lo = hi = best
+        while (hi - lo + 1) < config.EXTRACT_MAX_SENTENCES:
+            left = probs[lo - 1] if lo - 1 >= 0 else -1.0
+            right = probs[hi + 1] if hi + 1 < len(sents) else -1.0
+            if max(left, right) < config.RERANK_SCORE_FLOOR:
+                break
+            if right >= left:
+                hi += 1
+            else:
+                lo -= 1
+
+        chosen = sents[lo : hi + 1]
+        text = " ".join(s["text"].strip() for s in chosen).strip()
+        cs = min(s["char_start"] for s in chosen)
+        ce = max(s["char_end"] for s in chosen)
+        return text, float(probs[best]), cs, ce
+
+    def _citation(self, unit_id: int, char_start: int, char_end: int) -> Citation:
+        m = self.by_id[unit_id]
+        total = len(m["english_text"] or "") or 1
+        est_s, est_e = estimate_sentence_span(
+            m["start_sec"], m["end_sec"], char_start, char_end, total
         )
-        return True
-    except Exception:
-        return False
+        from chunking import broadcast_str
+        return Citation(
+            channel=m["channel"], filename=m["filename"], date=m["date"],
+            recorded_at=m["recorded_at"],
+            window_start_sec=m["start_sec"], window_end_sec=m["end_sec"],
+            broadcast_window_start=m["broadcast_start"],
+            broadcast_window_end=m["broadcast_end"],
+            est_broadcast_time=broadcast_str(m["recorded_at"], est_s),
+            offset_in_file=fmt_offset(est_s),
+        )
+
+    # --------------------------------------------------------------- search
+    def search(self, query: str, top_k: int = 5) -> dict:
+        corrected, fixes = correct_query(query, self.sym, config.SPELL_MAX_EDIT)
+
+        dense = self.dense_search(corrected, config.DENSE_TOPK)
+        bm25 = self.bm25_search(corrected, config.BM25_TOPK)
+        fused = self.rrf_fuse(dense, bm25, config.RRF_K)
+
+        if not fused:
+            return {"query": query, "corrected_query": corrected,
+                    "corrections": fixes, "answers": [],
+                    "message": "No matching content found."}
+
+        reranked = self.rerank(corrected, fused[: max(20, config.RERANK_KEEP)],
+                               config.RERANK_KEEP)
+
+        answers: List[Answer] = []
+        seen = set()
+        for unit_id, _ in reranked:
+            got = self._extract_span(corrected, unit_id)
+            if not got:
+                continue
+            text, prob, cs, ce = got
+            key = text.lower()
+            if key in seen:
+                continue
+            seen.add(key)
+            m = self.by_id[unit_id]
+            answers.append(Answer(
+                text=text, score=round(prob, 4),
+                english_unit=m["english_text"] or "",
+                hindi_source=m["hindi_text"],
+                citation=self._citation(unit_id, cs, ce),
+            ))
+            if len(answers) >= top_k:
+                break
+
+        return {
+            "query": query,
+            "corrected_query": corrected,
+            "corrections": [{"from": a, "to": b} for a, b in fixes],
+            "answers": [_answer_to_dict(a) for a in answers],
+            "message": None if answers else "No confident answer in the archive.",
+        }
+
+    def debug(self, query: str, top_k: int = 10) -> dict:
+        """Raw fused + rerank scores, no floor - for tuning."""
+        corrected, fixes = correct_query(query, self.sym, config.SPELL_MAX_EDIT)
+        dense = self.dense_search(corrected, config.DENSE_TOPK)
+        bm25 = self.bm25_search(corrected, config.BM25_TOPK)
+        fused = self.rrf_fuse(dense, bm25, config.RRF_K)
+        reranked = self.rerank(corrected, fused[:20], top_k)
+        return {
+            "query": query, "corrected_query": corrected,
+            "corrections": [{"from": a, "to": b} for a, b in fixes],
+            "dense_ids": dense[:top_k], "bm25_ids": bm25[:top_k],
+            "reranked": [
+                {"unit_id": d, "ce_prob": round(p, 4),
+                 "english": (self.by_id[d]["english_text"] or "")[:200]}
+                for d, p in reranked
+            ],
+        }
 
 
-def _ollama(prompt: str, timeout: int = 90) -> str:
-    import json as _json
-    payload = _json.dumps({
-        "model":   config.LLM_MODEL,
-        "prompt":  prompt,
-        "stream":  False,
-        "think":   False,
-        "options": {"temperature": 0.1},
-    }).encode()
-    req = urllib.request.Request(
-        config.OLLAMA_URL, data=payload,
-        headers={"Content-Type": "application/json"}, method="POST",
-    )
-    try:
-        with urllib.request.urlopen(req, timeout=timeout) as resp:
-            text = _json.loads(resp.read())["response"].strip()
-            return re.sub(r"<think>.*?</think>", "", text, flags=re.DOTALL).strip()
-    except Exception as exc:
-        log.warning(f"Ollama: {exc}")
-        return ""
+def _answer_to_dict(a: Answer) -> dict:
+    d = asdict(a)
+    return d
 
 
-_REWRITE_PROMPT = """You are a search query optimizer for a Hindi news archive.
-
-Fix any typos, spelling errors, or unclear phrasing in the following search query.
-Normalize proper nouns, politician names, and place names to their standard English spelling.
-Output ONLY the corrected query — no explanation, no quotes, no extra punctuation.
-If the query is already correct, output it unchanged.
-
-Query: {query}
-Corrected query:"""
+_singleton: Optional[Retriever] = None
 
 
-def rewrite_query(query: str) -> str:
-    """Use the LLM to fix typos and normalize entity names before embedding."""
-    if not _ollama_ok():
-        return query
-
-    rewritten = _ollama(_REWRITE_PROMPT.format(query=query), timeout=15)
-    if not rewritten:
-        return query
-
-    rewritten = rewritten.strip().splitlines()[0].strip()
-    if not rewritten or len(rewritten) > 3 * len(query):
-        log.warning("Query rewrite produced unexpected output — using original")
-        return query
-
-    if rewritten != query:
-        log.info("Query rewritten: %r -> %r", query, rewritten)
-    return rewritten
-
-
-_SUMMARY_PROMPT = """The user searched for: "{query}"
-
-Below are the most relevant Hindi news transcript segments, already translated to English.
-Write a concise 3-8 sentence English summary that directly answers the query
-using ONLY facts from these segments. Do not invent anything.
-
-SEGMENTS:
-{context}
-
-Summary:"""
-
-
-def summarize(query: str, chunks: List[Chunk]) -> str:
-    if not chunks:
-        return "No relevant content found in transcripts for this query."
-
-    context = "\n\n".join(
-        f"[{c.rank}] {c.channel} | {c.broadcast_start}-{c.broadcast_end}\n{c.english_text}"
-        for c in chunks
-    )
-
-    if not _ollama_ok():
-        log.warning("Ollama not reachable. Run: ollama serve && ollama pull %s", config.LLM_MODEL)
-        return f"[Ollama offline] Top result: {chunks[0].english_text[:500]}"
-
-    return _ollama(_SUMMARY_PROMPT.format(query=query, context=context[:8000]))            or chunks[0].english_text[:500]
-
-
-# ---------------------------------------------------------------------------
-# Public entry point
-# ---------------------------------------------------------------------------
-
-def retrieve(
-    query: str,
-    top_k: int = config.TOP_K,
-    score_threshold: float = config.SCORE_THRESHOLD,
-    query_rewrite: bool = config.QUERY_REWRITE,
-) -> dict:
-    original_query = query
-    if query_rewrite:
-        query = rewrite_query(query)
-
-    chunks  = search(query, top_k=top_k, score_threshold=score_threshold)
-    summary = summarize(query, chunks)
-
-    return {
-        "query":            original_query,
-        "rewritten_query":  query,
-        "total":            len(chunks),
-        "summary":          summary,
-        "score_threshold":  score_threshold,
-        "faiss_candidates": config.FAISS_CANDIDATES,
-        "chunks": [
-            {
-                "rank":            c.rank,
-                "score":           c.score,
-                "channel":         c.channel,
-                "filename":        c.filename,
-                "date":            c.date,
-                "broadcast_start": c.broadcast_start,
-                "broadcast_end":   c.broadcast_end,
-                "start_sec":       c.start_sec,
-                "end_sec":         c.end_sec,
-                "hindi_text":      c.hindi_text,
-                "english_text":    c.english_text,
-            }
-            for c in chunks
-        ],
-    }
+def get_retriever() -> Retriever:
+    global _singleton
+    if _singleton is None:
+        _singleton = Retriever()
+    return _singleton

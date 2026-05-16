@@ -1,34 +1,75 @@
 """
-translator.py  -  Hindi → English translation using AI4Bharat IndicTrans2.
+translator.py  -  Hindi -> English translation using AI4Bharat IndicTrans2.
 
-Model options (set INDICTRANS_MODEL in config.py or env):
-  ai4bharat/indictrans2-indic-en-dist-200M   ~200M params, ~800 MB, fast
-  ai4bharat/indictrans2-indic-en-1B          ~1B params,  ~2 GB in fp16, best quality
+Model options (config.INDICTRANS_MODEL):
+  ai4bharat/indictrans2-indic-en-1B          ~2 GB fp16, best quality (GPU)
+  ai4bharat/indictrans2-indic-en-dist-200M   ~800 MB, fast CPU fallback
 
-Install:
-    pip install IndicTransToolkit
-    pip install flash-attn          (optional but recommended for RTX 3060)
-    huggingface-cli login           (model is gated — accept terms at huggingface.co first)
-
-HuggingFace model page (accept terms here before first use):
-    https://huggingface.co/ai4bharat/indictrans2-indic-en-dist-200M
-    https://huggingface.co/ai4bharat/indictrans2-indic-en-1B
+The gated model requires `huggingface-cli login` (or HF_TOKEN in .env) and
+accepting terms on the model page once.
 """
 
 import logging
+import sys
+import types
 from typing import List
 
 import torch
 from transformers import AutoModelForSeq2SeqLM, AutoTokenizer
-from IndicTransToolkit.processor import IndicProcessor
+
+
+def _install_onnx_shim() -> None:
+    """
+    IndicTrans2's remote code does `from transformers.onnx import ...` at module
+    top level. transformers >=5 removed that module, but the imported symbols
+    are only used by ONNX export code paths that inference never touches.
+    Register a minimal stub so the model definition imports cleanly. This is
+    scoped to this process and does not affect other transformers usage.
+    """
+    import importlib.util
+    if importlib.util.find_spec("transformers.onnx") is not None:
+        return
+    if "transformers.onnx" in sys.modules:
+        return
+
+    onnx_mod = types.ModuleType("transformers.onnx")
+    utils_mod = types.ModuleType("transformers.onnx.utils")
+
+    class OnnxConfig:  # noqa: D401 - stub; real ONNX export is never used
+        default_fixed_batch = 2
+        default_fixed_sequence = 8
+
+    class OnnxConfigWithPast(OnnxConfig):
+        pass
+
+    class OnnxSeq2SeqConfigWithPast(OnnxConfigWithPast):
+        pass
+
+    def compute_effective_axis_dimension(dimension, fixed_dimension, num_token_to_add=0):
+        if dimension <= 0:
+            dimension = fixed_dimension
+        return dimension - num_token_to_add
+
+    onnx_mod.OnnxConfig = OnnxConfig
+    onnx_mod.OnnxConfigWithPast = OnnxConfigWithPast
+    onnx_mod.OnnxSeq2SeqConfigWithPast = OnnxSeq2SeqConfigWithPast
+    onnx_mod.utils = utils_mod
+    utils_mod.compute_effective_axis_dimension = compute_effective_axis_dimension
+
+    sys.modules["transformers.onnx"] = onnx_mod
+    sys.modules["transformers.onnx.utils"] = utils_mod
+
+try:  # IndicTransToolkit moved the processor module across versions
+    from IndicTransToolkit.processor import IndicProcessor
+except ImportError:  # pragma: no cover
+    from IndicTransToolkit import IndicProcessor
 
 import config
 
 log = logging.getLogger("translator")
 
-# Language codes for IndicTrans2
-SRC_LANG = "hin_Deva"   # Hindi in Devanagari script
-TGT_LANG = "eng_Latn"   # English in Latin script
+SRC_LANG = "hin_Deva"   # Hindi, Devanagari
+TGT_LANG = "eng_Latn"   # English, Latin
 
 _tokenizer = None
 _model     = None
@@ -38,34 +79,27 @@ _device    = None
 
 def _load():
     global _tokenizer, _model, _processor, _device
-
     if _model is not None:
         return
 
-    model_name = getattr(config, "INDICTRANS_MODEL",
-                         "ai4bharat/indictrans2-indic-en-dist-200M")
-    _device = "cuda" if torch.cuda.is_available() else "cpu"
+    _install_onnx_shim()
+    model_name = config.INDICTRANS_MODEL
+    _device = config.device()
+    log.info(f"Loading IndicTrans2: {model_name}  (device={_device})")
 
-    log.info(f"Loading IndicTrans2 model: {model_name}  (device={_device})")
-
-    _tokenizer = AutoTokenizer.from_pretrained(
-        model_name, trust_remote_code=True
-    )
+    _tokenizer = AutoTokenizer.from_pretrained(model_name, trust_remote_code=True)
     _processor = IndicProcessor(inference=True)
 
-    # Use flash_attention_2 if installed (faster on RTX 3060)
-    # Falls back gracefully if not available
     load_kwargs = dict(
         trust_remote_code=True,
         torch_dtype=torch.float16 if _device == "cuda" else torch.float32,
     )
     try:
-        import flash_attn  # noqa
+        import flash_attn  # noqa: F401
         load_kwargs["attn_implementation"] = "flash_attention_2"
-        log.info("flash_attn found — using FlashAttention-2")
+        log.info("flash_attn found - using FlashAttention-2")
     except ImportError:
-        log.info("flash_attn not installed — using standard attention "
-                 "(install with: pip install flash-attn)")
+        log.info("flash_attn not installed - using standard attention")
 
     _model = AutoModelForSeq2SeqLM.from_pretrained(model_name, **load_kwargs).to(_device)
     _model.eval()
@@ -73,7 +107,7 @@ def _load():
 
 
 def release() -> None:
-    """Unload the translation model from GPU and free VRAM."""
+    """Unload the translation model and free VRAM before the embedder loads."""
     global _tokenizer, _model, _processor, _device
     import gc
     if _model is not None:
@@ -86,43 +120,27 @@ def release() -> None:
     if torch.cuda.is_available():
         torch.cuda.empty_cache()
     gc.collect()
-    log.info("IndicTrans2 released from GPU")
+    log.info("IndicTrans2 released")
 
 
 def translate_batch(hindi_texts: List[str], batch_size: int = 16) -> List[str]:
     """
-    Translate a list of Hindi strings to English using IndicTrans2.
-
-    Uses the exact pipeline from the official AI4Bharat HuggingFace model card:
-      1. ip.preprocess_batch()   - script normalisation, tokeniser prep
-      2. tokenizer()             - encode to input IDs
-      3. model.generate()        - beam search translation
-      4. tokenizer.batch_decode() - decode output IDs
-      5. ip.postprocess_batch()  - entity replacement, cleanup
-
-    Args:
-        hindi_texts: list of Hindi strings (ASR transcript super-chunks)
-        batch_size:  reduce if GPU OOM; 16 is safe on RTX 3060 12GB
-
-    Returns:
-        list of English strings, same length as input
+    Translate Hindi strings to English using the official IndicTrans2 pipeline:
+    preprocess_batch -> tokenize -> generate (beam search) -> decode -> postprocess.
+    Returns a list of English strings, same length as input.
     """
     _load()
+    if _device == "cpu":
+        batch_size = min(batch_size, 8)
 
-    all_translations: List[str] = []
+    out: List[str] = []
     total = len(hindi_texts)
-
     for i in range(0, total, batch_size):
         batch = hindi_texts[i : i + batch_size]
 
-        # Step 1: IndicTrans2 preprocessing (script normalisation etc.)
-        preprocessed = _processor.preprocess_batch(
-            batch, src_lang=SRC_LANG, tgt_lang=TGT_LANG
-        )
-
-        # Step 2: Tokenise
+        pre = _processor.preprocess_batch(batch, src_lang=SRC_LANG, tgt_lang=TGT_LANG)
         inputs = _tokenizer(
-            preprocessed,
+            pre,
             truncation=True,
             padding="longest",
             return_tensors="pt",
@@ -130,9 +148,8 @@ def translate_batch(hindi_texts: List[str], batch_size: int = 16) -> List[str]:
             max_length=256,
         ).to(_device)
 
-        # Step 3: Generate translations
         with torch.no_grad():
-            generated_tokens = _model.generate(
+            gen = _model.generate(
                 **inputs,
                 use_cache=True,
                 min_length=0,
@@ -141,19 +158,10 @@ def translate_batch(hindi_texts: List[str], batch_size: int = 16) -> List[str]:
                 num_return_sequences=1,
             )
 
-        # Step 4: Decode
         decoded = _tokenizer.batch_decode(
-            generated_tokens,
-            skip_special_tokens=True,
-            clean_up_tokenization_spaces=True,
+            gen, skip_special_tokens=True, clean_up_tokenization_spaces=True
         )
+        out.extend(_processor.postprocess_batch(decoded, lang=TGT_LANG))
+        log.info(f"  translated {min(i + batch_size, total)}/{total}")
 
-        # Step 5: IndicTrans2 postprocessing (entity replacement, cleanup)
-        translations = _processor.postprocess_batch(decoded, lang=TGT_LANG)
-
-        all_translations.extend(translations)
-
-        done = min(i + batch_size, total)
-        log.info(f"  Translated {done}/{total}")
-
-    return all_translations
+    return out

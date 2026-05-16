@@ -1,0 +1,20 @@
+# Install in this order — torch must come before flash-attn
+
+# 1. PyTorch with CUDA 12 (RTX 3060)
+# Run manually first:
+# pip install torch torchvision torchaudio --index-url https://download.pytorch.org/whl/cu124
+
+# 2. Core dependencies
+flask>=3.0
+numpy>=1.26
+pip install "transformers>=4.40,<4.46"
+sentencepiece
+sentence-transformers>=3.0
+faiss-gpu-cu12
+
+# 3. IndicTrans2 (after torch is installed)
+IndicTransToolkit
+
+# 4. Optional but recommended for faster translation on RTX 3060
+# Install manually after torch:
+# pip install flash-attn --no-build-isolation

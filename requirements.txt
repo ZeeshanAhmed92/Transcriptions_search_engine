@@ -1,20 +1,25 @@
-# Install in this order — torch must come before flash-attn
+# Install order: torch first (CUDA build), then the rest.
+#
+# 1. PyTorch (CUDA 12 / RTX 3060) - install manually first:
+#    pip install torch torchvision torchaudio --index-url https://download.pytorch.org/whl/cu124
+#    (CPU-only fallback: pip install torch torchvision torchaudio)
 
-# 1. PyTorch with CUDA 12 (RTX 3060)
-# Run manually first:
-# pip install torch torchvision torchaudio --index-url https://download.pytorch.org/whl/cu124
-
-# 2. Core dependencies
+# 2. Core
 flask>=3.0
 numpy>=1.26
-pip install "transformers>=4.40,<4.46"
+transformers>=4.40
 sentencepiece
-sentence-transformers>=3.0
+sentence-transformers>=3.0          # also provides the CrossEncoder reranker
+
+# 3. Vector store - GPU build; CPU fallback: pip install faiss-cpu
 faiss-gpu-cu12
 
-# 3. IndicTrans2 (after torch is installed)
+# 4. Hybrid search + spell correction
+rank-bm25>=0.2.2
+symspellpy>=6.7
+
+# 5. IndicTrans2 Hindi->English (after torch is installed)
 IndicTransToolkit
 
-# 4. Optional but recommended for faster translation on RTX 3060
-# Install manually after torch:
-# pip install flash-attn --no-build-isolation
+# 6. Optional - faster IndicTrans2 on RTX 3060 (install after torch):
+#    pip install flash-attn --no-build-isolation
