@@ -64,7 +64,7 @@ try:  # IndicTransToolkit moved the processor module across versions
 except ImportError:  # pragma: no cover
     from IndicTransToolkit import IndicProcessor
 
-import config
+from . import config
 
 log = logging.getLogger("translator")
 

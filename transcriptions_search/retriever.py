@@ -24,10 +24,16 @@ from typing import Dict, List, Optional, Tuple
 import faiss
 import numpy as np
 
-import config
-from chunking import estimate_sentence_span, fmt_offset, split_sentences_en, tokenize_bm25
-from embedder import embed_query
-from spell import correct_query, load_symspell
+from . import config
+from .chunking import (
+    broadcast_str,
+    estimate_sentence_span,
+    fmt_offset,
+    split_sentences_en,
+    tokenize_bm25,
+)
+from .embedder import embed_query
+from .spell import correct_query, load_symspell
 
 log = logging.getLogger("retriever")
 
@@ -190,7 +196,6 @@ class Retriever:
         est_s, est_e = estimate_sentence_span(
             m["start_sec"], m["end_sec"], char_start, char_end, total
         )
-        from chunking import broadcast_str
         return Citation(
             channel=m["channel"], filename=m["filename"], date=m["date"],
             recorded_at=m["recorded_at"],
@@ -278,3 +283,9 @@ def get_retriever() -> Retriever:
     if _singleton is None:
         _singleton = Retriever()
     return _singleton
+
+
+def reset_retriever() -> None:
+    """Drop cached retriever so the next query reloads vector_store artifacts."""
+    global _singleton
+    _singleton = None

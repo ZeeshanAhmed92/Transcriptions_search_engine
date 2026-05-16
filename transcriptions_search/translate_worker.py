@@ -6,7 +6,7 @@ is compatible with IndicTrans2's remote model code). Invoked as a subprocess
 by xlate.py; never imported by the main/query process.
 
 Usage:
-    python translate_worker.py <input.json> <output.json> [batch_size]
+    python -m transcriptions_search.translate_worker <input.json> <output.json> [batch_size]
 
 input.json  : JSON list of Hindi strings
 output.json : JSON list of English strings (same length/order)
@@ -26,7 +26,7 @@ def main() -> int:
     with open(in_path, encoding="utf-8") as f:
         hindi = json.load(f)
 
-    import translator  # imports transformers from THIS venv
+    from . import translator
 
     english = translator.translate_batch(hindi, batch_size=batch_size)
     translator.release()

@@ -4,7 +4,7 @@ xlate.py  -  Orchestrates Hindi->English translation in an isolated venv.
 IndicTrans2's remote model code is incompatible with the main env's
 transformers>=5. ensure_env() builds a small dedicated venv (sharing the base
 env's heavy torch via --system-site-packages) with a pinned old transformers
-stack; translate() runs translate_worker.py inside it as a subprocess. The
+stack; translate() runs translate_worker inside it as a subprocess. The
 main/query process never imports transformers-for-translation.
 """
 
@@ -16,7 +16,7 @@ import sys
 import tempfile
 from typing import List
 
-import config
+from . import config
 
 log = logging.getLogger("xlate")
 
@@ -56,6 +56,15 @@ def ensure_env() -> None:
     log.info("Translation venv provisioned")
 
 
+def _worker_env() -> dict:
+    sub_env = dict(os.environ)
+    sub_env.setdefault("PYTORCH_CUDA_ALLOC_CONF", "expandable_segments:True")
+    root = str(config.PROJECT_ROOT)
+    existing = sub_env.get("PYTHONPATH", "")
+    sub_env["PYTHONPATH"] = f"{root}{os.pathsep}{existing}" if existing else root
+    return sub_env
+
+
 def translate(hindi_texts: List[str], batch_size: int = None) -> List[str]:
     """Translate Hindi -> English via the isolated venv subprocess."""
     if not hindi_texts:
@@ -64,27 +73,22 @@ def translate(hindi_texts: List[str], batch_size: int = None) -> List[str]:
         batch_size = config.TRANSLATE_BATCH
     ensure_env()
 
-    os.makedirs(config.ARTIFACT_DIR, exist_ok=True)
     with tempfile.NamedTemporaryFile(
-        "w", suffix=".json", dir=config.ARTIFACT_DIR, delete=False, encoding="utf-8"
+        "w", suffix=".json", delete=False, encoding="utf-8"
     ) as fin:
         json.dump(hindi_texts, fin, ensure_ascii=False)
         in_path = fin.name
     out_path = in_path + ".out"
 
-    sub_env = dict(os.environ)
-    # Reduce allocator fragmentation - the GPU may be shared with other procs.
-    sub_env.setdefault("PYTORCH_CUDA_ALLOC_CONF", "expandable_segments:True")
-
     try:
         log.info(f"Translating {len(hindi_texts)} texts via {config.TRANSLATE_PYTHON} "
                  f"(batch={batch_size})")
         subprocess.run(
-            [config.TRANSLATE_PYTHON, "translate_worker.py",
+            [config.TRANSLATE_PYTHON, "-m", "transcriptions_search.translate_worker",
              in_path, out_path, str(batch_size)],
             check=True,
-            cwd=os.path.dirname(os.path.abspath(__file__)),
-            env=sub_env,
+            cwd=str(config.PROJECT_ROOT),
+            env=_worker_env(),
         )
         with open(out_path, encoding="utf-8") as f:
             english = json.load(f)

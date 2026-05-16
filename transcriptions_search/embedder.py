@@ -16,7 +16,7 @@ import torch.nn.functional as F
 from torch import Tensor
 from transformers import AutoModel, AutoTokenizer
 
-import config
+from . import config
 
 log = logging.getLogger("embedder")
 

@@ -1,26 +1,31 @@
+#!/usr/bin/env python3
 """
-app.py  -  CLI + Flask API for the Hindi-news RAG search system.
+app.py  -  CLI and Flask server entry point.
 
 CLI
-  python app.py build                         build all artifacts
-  python app.py query "your question"         pretty-printed answer + citation
-  python app.py query --json "..."            machine-readable JSON
-  python app.py query --top-k 3 "..."         return up to N spans
-  python app.py serve                         start the Flask API
+  python app.py build-chunks
+  python app.py build-vector-store
+  python app.py build
+  python app.py query "your question"
+  python app.py serve
 
-API
-  POST /build                 -> run the pipeline
-  POST /search {"query": ...} -> precise spans + citations
-  POST /debug  {"query": ...} -> raw fused/rerank scores (no floor)
-  GET  /health                -> status + model names
+API endpoints live in transcriptions_search/routes.py (see GUIDE.md).
 """
 
 import argparse
 import json
 import logging
 import sys
+from pathlib import Path
 
-import config
+_ROOT = Path(__file__).resolve().parent
+if str(_ROOT) not in sys.path:
+    sys.path.insert(0, str(_ROOT))
+
+from transcriptions_search import config
+from transcriptions_search.pipeline import run, run_chunks, run_vector_store
+from transcriptions_search.retriever import get_retriever, reset_retriever
+from transcriptions_search.routes import create_app
 
 logging.basicConfig(level=logging.INFO, format="%(asctime)s  %(message)s")
 log = logging.getLogger("app")
@@ -48,15 +53,26 @@ def _print_human(res: dict) -> None:
     print()
 
 
+def cmd_build_chunks() -> int:
+    print(json.dumps(run_chunks(), indent=2))
+    return 0
+
+
+def cmd_build_vector_store() -> int:
+    res = run_vector_store()
+    reset_retriever()
+    print(json.dumps(res, indent=2))
+    return 0
+
+
 def cmd_build() -> int:
-    from pipeline import run
     res = run()
+    reset_retriever()
     print(json.dumps(res, indent=2))
     return 0
 
 
 def cmd_query(args) -> int:
-    from retriever import get_retriever
     res = get_retriever().search(args.text, top_k=args.top_k)
     if args.json:
         print(json.dumps(res, ensure_ascii=False, indent=2))
@@ -66,45 +82,9 @@ def cmd_query(args) -> int:
 
 
 def cmd_serve() -> int:
-    from flask import Flask, jsonify, request
-
-    app = Flask(__name__)
-
-    @app.get("/health")
-    def health():
-        try:
-            from retriever import get_retriever
-            r = get_retriever()
-            return jsonify({"status": "ok", "units": len(r.meta),
-                            "manifest": r.manifest})
-        except Exception as e:  # noqa: BLE001
-            return jsonify({"status": "not_built", "error": str(e)}), 503
-
-    @app.post("/build")
-    def build():
-        from pipeline import run
-        return jsonify(run())
-
-    @app.post("/search")
-    def search():
-        body = request.get_json(force=True, silent=True) or {}
-        q = (body.get("query") or "").strip()
-        if not q:
-            return jsonify({"error": "missing 'query'"}), 400
-        from retriever import get_retriever
-        return jsonify(get_retriever().search(q, top_k=int(body.get("top_k", 5))))
-
-    @app.post("/debug")
-    def debug():
-        body = request.get_json(force=True, silent=True) or {}
-        q = (body.get("query") or "").strip()
-        if not q:
-            return jsonify({"error": "missing 'query'"}), 400
-        from retriever import get_retriever
-        return jsonify(get_retriever().debug(q, top_k=int(body.get("top_k", 10))))
-
+    flask_app = create_app()
     log.info(f"Serving on http://0.0.0.0:{config.PORT}")
-    app.run(host="0.0.0.0", port=config.PORT)
+    flask_app.run(host="0.0.0.0", port=config.PORT)
     return 0
 
 
@@ -112,7 +92,9 @@ def main() -> int:
     p = argparse.ArgumentParser(description="Hindi-news RAG search")
     sub = p.add_subparsers(dest="cmd", required=True)
 
-    sub.add_parser("build", help="build all retrieval artifacts")
+    sub.add_parser("build-chunks", help="create chunks.db from transcriptions.db")
+    sub.add_parser("build-vector-store", help="build vector_store/ from chunks.db")
+    sub.add_parser("build", help="run both build steps")
 
     q = sub.add_parser("query", help="search the archive")
     q.add_argument("text", help="English question")
@@ -122,6 +104,10 @@ def main() -> int:
     sub.add_parser("serve", help="start the Flask API")
 
     args = p.parse_args()
+    if args.cmd == "build-chunks":
+        return cmd_build_chunks()
+    if args.cmd == "build-vector-store":
+        return cmd_build_vector_store()
     if args.cmd == "build":
         return cmd_build()
     if args.cmd == "query":

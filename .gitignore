@@ -41,6 +41,10 @@ env/
 # Jupyter
 .ipynb_checkpoints/
 
+# Build outputs
+vector_store/
+artifacts/
+
 # Logs and caches
 *.log
 .cache/
@@ -48,7 +52,8 @@ env/
 .mypy_cache/
 .ruff_cache/
 
-# Local databases (uncomment if you do not want DBs in git)
+# Local databases
+data/db/*.db
 *.db
 # *.sqlite
 # *.sqlite3

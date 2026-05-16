@@ -1,15 +1,10 @@
 """
-pipeline.py  -  Build all retrieval artifacts from transcriptions.db.
+pipeline.py  -  Two-step build pipeline.
 
-  1. parse segments -> merge into retrieval units (matra-healed)
-  2. translate each unit Hindi -> English (IndicTrans2)            -> chunks.db
-  3. embed English units (BGE-m3) -> FAISS IndexFlatIP             -> dense.faiss + meta.jsonl
-  4. BM25 over English units                                       -> bm25.pkl
-  5. SymSpell dictionary from English corpus                       -> symspell_dict.txt
-  6. split English units into sentences (extraction sub-index)     -> sentences.jsonl
-  7. manifest (model names / dims / counts, build/query guard)     -> manifest.json
+  Step 1  run_chunks()         -> data/db/chunks.db
+  Step 2  run_vector_store()  -> vector_store/ (FAISS, BM25, SymSpell, sentences, manifest)
 
-Run:  python pipeline.py     (or:  python app.py build)
+Run:  python app.py build-chunks | build-vector-store | build
 """
 
 import json
@@ -23,11 +18,10 @@ import faiss
 import numpy as np
 from rank_bm25 import BM25Okapi
 
-import config
-import xlate
-from chunking import build_units, parse_segments, split_sentences_en, tokenize_bm25, broadcast_str
-from embedder import embed_passages
-from spell import build_frequency_dict, save_dict
+from . import config, xlate
+from .chunking import build_units, parse_segments, split_sentences_en, tokenize_bm25, broadcast_str
+from .embedder import embed_passages
+from .spell import build_frequency_dict, save_dict
 
 logging.basicConfig(level=logging.INFO, format="%(asctime)s  %(message)s")
 log = logging.getLogger("pipeline")
@@ -86,6 +80,7 @@ def build_chunks(
     log.info(f"Translating {len(units)} units  Hindi -> English ...")
     english = xlate.translate([u.hindi_text for u in units])
 
+    os.makedirs(os.path.dirname(chunks_db) or ".", exist_ok=True)
     dst = sqlite3.connect(chunks_db)
     dst.executescript(_SCHEMA)
     dst.execute("DELETE FROM units")
@@ -202,24 +197,66 @@ def write_manifest(counts: dict) -> None:
         json.dump(manifest, f, indent=2)
 
 
-def run() -> dict:
+def run_chunks() -> dict:
+    """Build chunks.db: parse ASR segments, translate Hindi -> English."""
     t0 = time.time()
-    os.makedirs(config.ARTIFACT_DIR, exist_ok=True)
+    os.makedirs(config.DB_DIR, exist_ok=True)
+    n_units = build_chunks()
+    return {
+        "status": "ok",
+        "step": "chunks",
+        "chunks_db": config.CHUNKS_DB,
+        "units": n_units,
+        "elapsed_s": round(time.time() - t0, 1),
+    }
 
-    n_units = build_chunks()  # translation runs in the isolated venv subprocess
+
+def run_vector_store() -> dict:
+    """Build vector_store/ indexes from chunks.db (FAISS, BM25, SymSpell, sentences)."""
+    t0 = time.time()
+    os.makedirs(config.VECTOR_STORE_DIR, exist_ok=True)
+
+    if not os.path.isfile(config.CHUNKS_DB):
+        raise FileNotFoundError(
+            f"chunks.db not found at {config.CHUNKS_DB}. Run build/chunks first."
+        )
 
     n_vec = build_dense_index()
     n_bm25 = build_bm25()
     n_terms = build_symspell()
     n_sent = build_sentence_index()
 
-    counts = {"units": n_units, "vectors": n_vec, "bm25_docs": n_bm25,
-              "symspell_terms": n_terms, "sentences": n_sent}
+    counts = {
+        "units": n_vec,
+        "vectors": n_vec,
+        "bm25_docs": n_bm25,
+        "symspell_terms": n_terms,
+        "sentences": n_sent,
+    }
     write_manifest(counts)
 
-    result = {"status": "ok", "elapsed_s": round(time.time() - t0, 1),
-              "model": config.EMBEDDING_MODEL, **counts}
-    return result
+    return {
+        "status": "ok",
+        "step": "vector_store",
+        "vector_store_dir": config.VECTOR_STORE_DIR,
+        "model": config.EMBEDDING_MODEL,
+        "elapsed_s": round(time.time() - t0, 1),
+        **counts,
+    }
+
+
+def run() -> dict:
+    """Full pipeline: chunks.db then vector_store/."""
+    t0 = time.time()
+    chunks = run_chunks()
+    vector = run_vector_store()
+    return {
+        "status": "ok",
+        "step": "full",
+        "elapsed_s": round(time.time() - t0, 1),
+        "chunks": chunks,
+        "vector_store": vector,
+    }
 
 
 if __name__ == "__main__":
