@@ -23,3 +23,8 @@ IndicTransToolkit
 
 # 6. Optional - faster IndicTrans2 on RTX 3060 (install after torch):
 #    pip install flash-attn --no-build-isolation
+
+# 7. LLM chat (local) - requires Ollama server running:
+#    curl -fsSL https://ollama.com/install.sh | sh && ollama serve
+#    ollama pull llama3.2:3b
+requests>=2.31

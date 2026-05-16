@@ -66,12 +66,27 @@ def load_symspell(path: str, max_edit_distance: int = 2) -> SymSpell:
     return sym
 
 
+def _min_freq_for_token(low: str, min_freq: int, min_freq_short: int, short_max_len: int) -> int:
+    if len(low) <= short_max_len:
+        return min_freq_short
+    return min_freq
+
+
 def correct_query(
-    query: str, sym: SymSpell, max_edit_distance: int = 2
+    query: str,
+    sym: SymSpell,
+    max_edit_distance: int = 2,
+    min_freq: int = 2,
+    min_freq_short: int = 3,
+    short_max_len: int = 5,
 ) -> Tuple[str, List[Tuple[str, str]]]:
     """
     Token-wise spell correction. In-vocabulary words, numbers and punctuation
     are left untouched. Returns (corrected_query, [(original, fixed), ...]).
+
+    min_freq: a suggested correction is only applied when the target word
+    appears at least this many times in the corpus. This prevents ASR-noise
+    words (freq 1-2) from acting as correction targets.
     """
     corrections: List[Tuple[str, str]] = []
     out_tokens: List[str] = []
@@ -96,7 +111,9 @@ def correct_query(
             low, Verbosity.TOP, max_edit_distance=max_edit_distance,
             include_unknown=False, transfer_casing=False,
         )
-        if sug and sug[0].term != low and sug[0].distance > 0:
+        need = _min_freq_for_token(low, min_freq, min_freq_short, short_max_len)
+        if (sug and sug[0].term != low and sug[0].distance > 0
+                and sug[0].count >= need):
             fixed = sug[0].term
             out_tokens.append(fixed)
             corrections.append((tok, fixed))

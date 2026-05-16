@@ -1,11 +1,11 @@
 """
-embedder.py  -  Dense embeddings for the English text.
+embedder.py  -  Dense embeddings for English text (sentences at index time).
 
-BAAI/bge-m3   : CLS-token pool, no prefix, 1024-d
+Build: each row in chunks.db `sentences.text` is embedded (BGE-m3, 1024-d).
+Query: the user question is embedded with the same model.
+
+BAAI/bge-m3   : CLS-token pool, no prefix
 intfloat/e5-* : average pool, "query:"/"passage:" prefix
-
-pipeline.py (build) and retriever.py (query) BOTH import from here so the
-embedding implementation is identical at index-build and query time.
 """
 
 import logging

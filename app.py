@@ -12,6 +12,10 @@ CLI
 API endpoints live in transcriptions_search/routes.py (see GUIDE.md).
 """
 
+import os
+# Must be set before torch initialises the CUDA allocator.
+os.environ.setdefault("PYTORCH_CUDA_ALLOC_CONF", "expandable_segments:True")
+
 import argparse
 import json
 import logging
@@ -42,14 +46,14 @@ def _print_human(res: dict) -> None:
     for i, a in enumerate(res["answers"], 1):
         c = a["citation"]
         print(f"\n--- Result {i}  (relevance {a['score']:.2f}) ---")
-        print(f"  {a['text']}")
+        print(f"  EN: {a['english_text']}")
+        print(f"  HI: {a['hindi_text']}")
         print(f"  Channel  : {c['channel']}")
         print(f"  File     : {c['filename']}")
         print(f"  Aired at : {c['est_broadcast_time']}  "
-              f"(file offset {c['offset_in_file']})")
+              f"(offset {c['offset_in_file']})")
         print(f"  Window   : {c['broadcast_window_start']} -> "
-              f"{c['broadcast_window_end']}  "
-              f"[{c['window_start_sec']}s-{c['window_end_sec']}s]")
+              f"{c['broadcast_window_end']}")
     print()
 
 
@@ -99,7 +103,8 @@ def main() -> int:
     q = sub.add_parser("query", help="search the archive")
     q.add_argument("text", help="English question")
     q.add_argument("--json", action="store_true", help="JSON output")
-    q.add_argument("--top-k", type=int, default=5, dest="top_k")
+    q.add_argument("--top-k", type=int, default=5, dest="top_k",
+                   help="Max results (0 = all segments above relevance floor)")
 
     sub.add_parser("serve", help="start the Flask API")
 

@@ -84,15 +84,106 @@ def build_all():
 
 @api.post("/search")
 def search():
-    """Search the archive. Body: {"query": "...", "top_k": 5}"""
+    """Search the archive.
+
+    Body: {"query": "...", "top_k": 5}
+    top_k=0  →  return ALL segments that clear the relevance floor (exhaustive).
+    top_k>0  →  return at most top_k results (default 5, faster).
+    """
     body = request.get_json(force=True, silent=True) or {}
     q = (body.get("query") or "").strip()
     if not q:
         return jsonify({"error": "missing 'query'"}), 400
     try:
-        return jsonify(get_retriever().search(q, top_k=int(body.get("top_k", 5))))
+        top_k = int(body.get("top_k", 5))
+        return jsonify(get_retriever().search(q, top_k=top_k))
     except Exception as e:  # noqa: BLE001
         return jsonify({"error": str(e)}), 503
+
+
+@api.post("/chat")
+def chat():
+    """
+    RAG chat: retrieve relevant spans then ask a local Ollama LLM to synthesise an answer.
+    Body: {"query": "...", "top_k": 3}
+    Requires Ollama running: ollama serve && ollama pull llama3.2:3b
+    """
+    body = request.get_json(force=True, silent=True) or {}
+    q = (body.get("query") or "").strip()
+    if not q:
+        return jsonify({"error": "missing 'query'"}), 400
+
+    try:
+        results = get_retriever().search(q, top_k=int(body.get("top_k", 3)))
+    except Exception as e:
+        return jsonify({"error": str(e)}), 503
+
+    answers = results.get("answers", [])
+    if not answers:
+        return jsonify({
+            "query": q,
+            "answer": "No relevant information found in the archive for this query.",
+            "sources": [],
+        })
+
+    context_blocks = []
+    for i, a in enumerate(answers, 1):
+        c = a["citation"]
+        context_blocks.append(
+            f"[Excerpt {i} | Channel: {c['channel']} | File: {c['filename']} "
+            f"| Broadcast: {c['est_broadcast_time']}]\n{a['english_text']}"
+        )
+    context = "\n\n".join(context_blocks)
+
+    system_prompt = (
+        "You are an assistant that answers questions using only the provided Hindi news "
+        "broadcast excerpts (already translated to English). "
+        "Be concise and factual. Cite the broadcast time and channel when relevant. "
+        "If the excerpts do not contain enough information, say so clearly."
+    )
+
+    try:
+        import json as _json
+        import requests as _req
+        resp = _req.post(
+            f"{config.OLLAMA_URL}/api/chat",
+            json={
+                "model": config.OLLAMA_MODEL,
+                "stream": True,
+                "think": config.LLM_THINK,
+                "options": {
+                    "num_predict": config.LLM_MAX_TOKENS,
+                    "num_gpu": config.LLM_NUM_GPU,
+                },
+                "messages": [
+                    {"role": "system", "content": system_prompt},
+                    {"role": "user", "content": f"Context:\n{context}\n\nQuestion: {q}"},
+                ],
+            },
+            stream=True,
+            timeout=(10, config.LLM_CHUNK_TIMEOUT),
+        )
+        resp.raise_for_status()
+        parts = []
+        for raw in resp.iter_lines():
+            if not raw:
+                continue
+            chunk = _json.loads(raw)
+            parts.append(chunk.get("message", {}).get("content", ""))
+            if chunk.get("done"):
+                break
+        answer_text = "".join(parts).strip()
+    except Exception as e:
+        log.exception("LLM call failed")
+        return jsonify({"error": f"LLM call failed: {e}"}), 503
+
+    return jsonify({
+        "query": q,
+        "corrected_query": results.get("corrected_query", q),
+        "corrections": results.get("corrections", []),
+        "answer": answer_text,
+        "sources": answers,
+    })
 
 
 @api.post("/debug")
