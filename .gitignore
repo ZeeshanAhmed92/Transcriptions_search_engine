@@ -57,3 +57,6 @@ data/db/*.db
 *.db
 # *.sqlite
 # *.sqlite3
+
+# Isolated translation environment (created on first run)
+.venv_translate/
